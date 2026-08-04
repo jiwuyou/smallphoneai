@@ -26,6 +26,28 @@ first_existing_dir() {
   return 1
 }
 
+first_existing_file() {
+  local candidate
+  for candidate in "$@"; do
+    if [ -f "$candidate" ]; then
+      printf '%s\n' "$candidate"
+      return 0
+    fi
+  done
+  return 1
+}
+
+cleanup_dirs=""
+
+cleanup_generated_dirs() {
+  local dir
+  for dir in $cleanup_dirs; do
+    [ -n "$dir" ] && rm -rf "$dir"
+  done
+}
+
+trap cleanup_generated_dirs EXIT
+
 require_payload_contract() {
   local name="$1"
   local source="$2"
@@ -123,6 +145,127 @@ script_payload_block_rejects_line() {
   ' "$script"
 }
 
+find_hermes_browser_payload_artifact() {
+  local source="$1"
+
+  find "$source" -print \
+    | LC_ALL=C grep -Eim 1 '(^|/)(ms-playwright|playwright|playwright-core|chromium|chrome-linux|chrome-win|chrome-mac|\.local-browsers)(/|$)|(^|/)[^/]*(playwright|chromium)[^/]*\.(zip|tar|tgz|gz|whl|deb|so|bin|exe)$' \
+    || true
+}
+
+require_hermes_no_browser_payload_artifacts() {
+  local source="$1"
+  local artifact
+
+  artifact="$(find_hermes_browser_payload_artifact "$source")"
+  [ -z "$artifact" ] || die "Hermes APK payload must not bundle Playwright/Chromium browser artifacts: $artifact"
+}
+
+require_hermes_install_offline_contract() {
+  local script="$1"
+
+  grep -Eq -- '(^|[[:space:]])--offline($|[[:space:]])|OPENHOUSE_HERMES_OFFLINE|HERMES_OFFLINE' "$script" \
+    || die "Hermes install.sh must support an offline install mode: $script"
+  grep -Fq -- '--no-index' "$script" \
+    || die "Hermes install.sh offline mode must use pip --no-index: $script"
+  grep -Fq -- '--find-links' "$script" \
+    || die "Hermes install.sh offline mode must use pip --find-links: $script"
+  grep -Eq -- 'offline/wheelhouse|HERMES_OFFLINE_WHEELHOUSE' "$script" \
+    || die "Hermes install.sh offline mode must use the bundled offline/wheelhouse: $script"
+  grep -Eq -- 'offline/constraints\.txt|HERMES_OFFLINE_CONSTRAINTS' "$script" \
+    || die "Hermes install.sh offline mode must use the bundled offline/constraints.txt: $script"
+  grep -Fq -- '--without-pip' "$script" \
+    || die "Hermes install.sh offline mode must create venvs without system ensurepip: $script"
+  grep -Eq -- 'bootstrap_offline_pip|pip-[*][.]whl|pip-.*[.]whl' "$script" \
+    || die "Hermes install.sh offline mode must bootstrap pip from the bundled wheelhouse: $script"
+}
+
+resolve_hermes_wheelhouse_dir() {
+  local agent_source="$1"
+  local webui_source="$2"
+  local candidate
+  local offline_dir="${SMALLPHONEAI_HERMES_OFFLINE_DIR:-}"
+  local candidates=()
+
+  [ -n "${SMALLPHONEAI_HERMES_WHEELHOUSE_DIR:-}" ] && candidates+=("$SMALLPHONEAI_HERMES_WHEELHOUSE_DIR")
+  [ -n "$offline_dir" ] && candidates+=("$offline_dir/wheelhouse")
+  candidates+=(
+    "$agent_source/openhouse/offline/wheelhouse"
+    "$agent_source/offline/wheelhouse"
+    "$webui_source/offline/wheelhouse"
+  )
+
+  for candidate in "${candidates[@]}"; do
+    if [ -d "$candidate" ]; then
+      printf '%s\n' "$candidate"
+      return 0
+    fi
+  done
+  return 1
+}
+
+resolve_hermes_constraints_file() {
+  local agent_source="$1"
+  local webui_source="$2"
+  local wheelhouse_dir="$3"
+  local offline_dir="${SMALLPHONEAI_HERMES_OFFLINE_DIR:-}"
+  local candidates=()
+
+  [ -n "${SMALLPHONEAI_HERMES_CONSTRAINTS_FILE:-}" ] && candidates+=("$SMALLPHONEAI_HERMES_CONSTRAINTS_FILE")
+  [ -n "$offline_dir" ] && candidates+=("$offline_dir/constraints.txt")
+  candidates+=(
+    "$(dirname "$wheelhouse_dir")/constraints.txt"
+    "$agent_source/openhouse/offline/constraints.txt"
+    "$agent_source/offline/constraints.txt"
+    "$webui_source/offline/constraints.txt"
+  )
+
+  first_existing_file "${candidates[@]}"
+}
+
+require_hermes_offline_payload_inputs() {
+  local wheelhouse_dir="$1"
+  local constraints_file="$2"
+
+  [ -d "$wheelhouse_dir" ] || die "Hermes offline wheelhouse directory does not exist: $wheelhouse_dir"
+  find "$wheelhouse_dir" -type f -name '*.whl' -print -quit | grep -q . \
+    || die "Hermes offline wheelhouse must contain at least one .whl: $wheelhouse_dir"
+  find "$wheelhouse_dir" -maxdepth 1 -type f -name 'pip-*.whl' -print -quit | grep -q . \
+    || die "Hermes offline wheelhouse must contain pip-*.whl for ensurepip-free installs: $wheelhouse_dir"
+  find "$wheelhouse_dir" -maxdepth 1 -type f -name 'setuptools-*.whl' -print -quit | grep -q . \
+    || die "Hermes offline wheelhouse must contain setuptools-*.whl: $wheelhouse_dir"
+  find "$wheelhouse_dir" -maxdepth 1 -type f -name 'wheel-*.whl' -print -quit | grep -q . \
+    || die "Hermes offline wheelhouse must contain wheel-*.whl: $wheelhouse_dir"
+  find "$wheelhouse_dir" -maxdepth 1 -type f -name '*-cp312-*' -print -quit | grep -q . \
+    || die "Hermes offline wheelhouse must contain Python 3.12 aarch64 native wheels: $wheelhouse_dir"
+  if find "$wheelhouse_dir" -maxdepth 1 -type f -name '*-cp313-*' -print -quit | grep -q .; then
+    die "Hermes offline wheelhouse must target the APK Ubuntu Python 3.12 runtime, found cp313 wheel in: $wheelhouse_dir"
+  fi
+  [ -s "$constraints_file" ] || die "Hermes offline constraints.txt must be a non-empty file: $constraints_file"
+  require_hermes_no_browser_payload_artifacts "$wheelhouse_dir"
+}
+
+write_hermes_install_wrapper() {
+  local tmp="$1"
+
+  cat >"$tmp/scripts/install.sh" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+
+script_dir="$(cd "$(dirname "$0")" >/dev/null 2>&1 && pwd)"
+bundle_root="$(cd "$script_dir/.." >/dev/null 2>&1 && pwd)"
+
+export OPENHOUSE_HERMES_OFFLINE="${OPENHOUSE_HERMES_OFFLINE:-1}"
+export HERMES_SKIP_APT="${HERMES_SKIP_APT:-1}"
+export HERMES_RUNTIME_ROOT="${HERMES_RUNTIME_ROOT:-/opt/openhouse/hermes}"
+export HERMES_AGENT_VENV="${HERMES_AGENT_VENV:-$HERMES_RUNTIME_ROOT/venv}"
+export HERMES_OFFLINE_WHEELHOUSE="${HERMES_OFFLINE_WHEELHOUSE:-$bundle_root/offline/wheelhouse}"
+export HERMES_OFFLINE_CONSTRAINTS="${HERMES_OFFLINE_CONSTRAINTS:-$bundle_root/offline/constraints.txt}"
+
+exec "$script_dir/install-upstream.sh" --offline "$@"
+EOF
+}
+
 require_hermes_payload_contract() {
   local agent_source="$1"
   local webui_source="$2"
@@ -139,6 +282,7 @@ require_hermes_payload_contract() {
   [ -f "$agent_source/openhouse/component-manifest.schema.json" ] || die "Hermes Agent source missing openhouse/component-manifest.schema.json: $agent_source"
   [ -f "$agent_source/openhouse/capabilities.json" ] || die "Hermes Agent source missing openhouse/capabilities.json: $agent_source"
   [ -f "$agent_source/openhouse/openhouse.ai.md" ] || die "Hermes Agent source missing openhouse/openhouse.ai.md: $agent_source"
+  require_hermes_install_offline_contract "$agent_source/openhouse/install.sh"
   [ -x "$agent_source/openhouse/start-hermes-webui.sh" ] \
     || die "Hermes start-hermes-webui.sh must be executable: $agent_source/openhouse/start-hermes-webui.sh"
   grep -Fq 'OPENHOUSE_FOREGROUND_START=hermes-webui-v2' "$agent_source/openhouse/start-hermes-webui.sh" \
@@ -181,25 +325,38 @@ write_hermes_payload() {
   local webui_source="$2"
   local archive="$3"
   local tmp
+  local wheelhouse_source
+  local constraints_source
 
   require_hermes_payload_contract "$agent_source" "$webui_source"
+  wheelhouse_source="$(resolve_hermes_wheelhouse_dir "$agent_source" "$webui_source")" \
+    || die "Hermes offline wheelhouse not found; set SMALLPHONEAI_HERMES_WHEELHOUSE_DIR or SMALLPHONEAI_HERMES_OFFLINE_DIR"
+  constraints_source="$(resolve_hermes_constraints_file "$agent_source" "$webui_source" "$wheelhouse_source")" \
+    || die "Hermes offline constraints.txt not found; set SMALLPHONEAI_HERMES_CONSTRAINTS_FILE or SMALLPHONEAI_HERMES_OFFLINE_DIR"
+  require_hermes_offline_payload_inputs "$wheelhouse_source" "$constraints_source"
 
   command -v rsync >/dev/null 2>&1 || die "rsync is required to package Hermes payload"
   tmp="$(mktemp -d "${TMPDIR:-/tmp}/smallphoneai-hermes-payload.XXXXXX")"
-  mkdir -p "$tmp/scripts" "$tmp/hermes-agent" "$tmp/hermes-webui"
+  mkdir -p "$tmp/scripts" "$tmp/hermes-agent" "$tmp/hermes-webui" "$tmp/offline/wheelhouse"
 
-  cp "$agent_source/openhouse/install.sh" "$tmp/scripts/install.sh"
+  cp "$agent_source/openhouse/install.sh" "$tmp/scripts/install-upstream.sh"
+  write_hermes_install_wrapper "$tmp"
   cp "$agent_source/openhouse/check.sh" "$tmp/scripts/check.sh"
   cp "$agent_source/openhouse/start-hermes-webui.sh" "$tmp/scripts/start-hermes-webui.sh"
   cp "$agent_source/openhouse/register-service.sh" "$tmp/scripts/register-service.sh"
   cp "$agent_source/openhouse/repair-hermes-webui.sh" "$tmp/scripts/repair-hermes-webui.sh"
   cp "$agent_source/openhouse/snapshot-hermes-webui.sh" "$tmp/scripts/snapshot-hermes-webui.sh"
   cp "$agent_source/openhouse/component-manifest.json" "$tmp/component-manifest.json"
+  cp "$agent_source/openhouse/component-manifest.json" "$tmp/scripts/component-manifest.json"
   cp "$agent_source/openhouse/component-manifest.schema.json" "$tmp/component-manifest.schema.json"
+  cp "$agent_source/openhouse/component-manifest.schema.json" "$tmp/scripts/component-manifest.schema.json"
   cp "$agent_source/openhouse/capabilities.json" "$tmp/capabilities.json"
+  cp "$agent_source/openhouse/capabilities.json" "$tmp/scripts/capabilities.json"
   cp "$agent_source/openhouse/openhouse.ai.md" "$tmp/openhouse.ai.md"
+  cp "$agent_source/openhouse/openhouse.ai.md" "$tmp/scripts/openhouse.ai.md"
   chmod 0755 \
     "$tmp/scripts/install.sh" \
+    "$tmp/scripts/install-upstream.sh" \
     "$tmp/scripts/check.sh" \
     "$tmp/scripts/start-hermes-webui.sh" \
     "$tmp/scripts/register-service.sh" \
@@ -213,6 +370,14 @@ write_hermes_payload() {
     --exclude='venv' \
     --exclude='.venv' \
     --exclude='node_modules' \
+    --exclude='ms-playwright' \
+    --exclude='playwright' \
+    --exclude='playwright-core' \
+    --exclude='chromium' \
+    --exclude='chrome-linux' \
+    --exclude='chrome-win' \
+    --exclude='chrome-mac' \
+    --exclude='.local-browsers' \
     --exclude='target' \
     --exclude='dist' \
     "$agent_source/" \
@@ -224,10 +389,32 @@ write_hermes_payload() {
     --exclude='venv' \
     --exclude='.venv' \
     --exclude='node_modules' \
+    --exclude='ms-playwright' \
+    --exclude='playwright' \
+    --exclude='playwright-core' \
+    --exclude='chromium' \
+    --exclude='chrome-linux' \
+    --exclude='chrome-win' \
+    --exclude='chrome-mac' \
+    --exclude='.local-browsers' \
     --exclude='target' \
     --exclude='dist' \
     "$webui_source/" \
     "$tmp/hermes-webui/"
+  rsync -a \
+    --exclude='ms-playwright' \
+    --exclude='playwright' \
+    --exclude='playwright-core' \
+    --exclude='chromium' \
+    --exclude='chrome-linux' \
+    --exclude='chrome-win' \
+    --exclude='chrome-mac' \
+    --exclude='.local-browsers' \
+    "$wheelhouse_source/" \
+    "$tmp/offline/wheelhouse/"
+  cp "$constraints_source" "$tmp/offline/constraints.txt"
+  require_hermes_offline_payload_inputs "$tmp/offline/wheelhouse" "$tmp/offline/constraints.txt"
+  require_hermes_no_browser_payload_artifacts "$tmp"
 
   log "Packaging Hermes from $agent_source and $webui_source"
   tar -czf "$payload_dir/$archive" -C "$tmp" .
@@ -293,6 +480,51 @@ payload_source_executable_contains_text() {
   LC_ALL=C strings "$executable" 2>/dev/null | grep -Fq "$pattern"
 }
 
+prepare_service_manager_payload_source() {
+  local source="$1"
+  local binary="${SMALLPHONEAI_SERVICE_MANAGER_BINARY:-}"
+  local candidate tmp
+
+  if [ -n "$binary" ]; then
+    [ -x "$binary" ] || die "SMALLPHONEAI_SERVICE_MANAGER_BINARY is not executable: $binary"
+    payload_source_executable_matches_arch "$binary" "$service_manager_payload_arch" \
+      || die "SMALLPHONEAI_SERVICE_MANAGER_BINARY must be $service_manager_payload_arch: $binary"
+  else
+    for candidate in \
+      "$source/target/${service_manager_payload_arch}-unknown-linux-gnu/release/service-manager" \
+      "$source/service-manager" \
+      "$source/target/release/service-manager"; do
+      [ -x "$candidate" ] || continue
+      if payload_source_executable_matches_arch "$candidate" "$service_manager_payload_arch"; then
+        binary="$candidate"
+        break
+      fi
+    done
+  fi
+
+  [ -n "$binary" ] || die "no service-manager binary matching $service_manager_payload_arch found under $source; set SMALLPHONEAI_SERVICE_MANAGER_BINARY"
+
+  tmp="$(mktemp -d "${TMPDIR:-/tmp}/smallphoneai-service-manager-payload.XXXXXX")"
+  cleanup_dirs="$cleanup_dirs $tmp"
+  tar \
+    --exclude='.git' \
+    --exclude='./.git' \
+    --exclude='./.git/*' \
+    --exclude='*/.git' \
+    --exclude='*/.git/*' \
+    --exclude='./target' \
+    --exclude='./target/*' \
+    --exclude='./dist' \
+    --exclude='./dist/*' \
+    -cf - \
+    -C "$source" \
+    . | tar -xf - -C "$tmp"
+  cp "$binary" "$tmp/service-manager"
+  chmod 0755 "$tmp/service-manager"
+  printf '[SmallPhoneAI] Using service-manager payload binary: %s\n' "$binary" >&2
+  printf '%s\n' "$tmp"
+}
+
 service_manager_source="${SMALLPHONEAI_SERVICE_MANAGER_SOURCE:-$(first_existing_dir /root/projects/service-manager "$root/../service-manager" || true)}"
 cc_connect_source="${SMALLPHONEAI_CC_CONNECT_SOURCE:-$(first_existing_dir /root/openhouse-connect-fresh /root/cc-connect-fresh /root/cc-connect "$root/../openhouse-connect-fresh" "$root/../openhouse-connect" "$root/../cc-connect" || true)}"
 smallphone_source="${SMALLPHONEAI_SMALLPHONE_SOURCE:-$(first_existing_dir /root/projects/smallphone/smallphone-active "$root/../smallphone-active" "$root/../smallphone" || true)}"
@@ -313,7 +545,8 @@ done
 mkdir -p "$payload_dir"
 rm -f "$payload_dir/service-manager.tar.gz" "$payload_dir/openhouse-connect.tar.gz" "$payload_dir/smallphone.tar.gz"
 
-write_payload "service-manager" "$service_manager_source" "service-manager.tar" "service-manager"
+service_manager_payload_source="$(prepare_service_manager_payload_source "$service_manager_source")"
+write_payload "service-manager" "$service_manager_payload_source" "service-manager.tar" "service-manager"
 write_payload "cc-connect/openhouse-connect" "$cc_connect_source" "openhouse-connect.tar" "openhouse-connect"
 write_payload "SmallPhone" "$smallphone_source" "smallphone.tar"
 if [ -n "$hermes_agent_source" ] && [ -n "$hermes_webui_source" ]; then
